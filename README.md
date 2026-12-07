@@ -93,7 +93,7 @@ library:
 #define AC_SILENT_AIM_ANGLE         (45.0)
 
 #include <open.mp>
-#include <anticheat>
+#include <PawnGuard>
 ```
 
 | Macro | Default | Description |
