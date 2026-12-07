@@ -41,7 +41,7 @@ logging, anti-flood and enforcement in one place.
 
 ```pawn
 #include <open.mp>
-#include <anticheat>
+#include <PawnGuard>
 ```
 
 > **Important:** PawnGuard must be included **after** `<open.mp>`. It relies on the open.mp
