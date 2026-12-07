@@ -10,8 +10,6 @@ It hooks all the callbacks it needs by itself (classic ALS pattern), so you do *
 callback code. Every detection flows through a single engine, `AC_TriggerDetection`, which keeps
 logging, anti-flood and enforcement in one place.
 
-> Version: `2.0.0-openmp`
-
 ---
 
 ## Features
@@ -240,3 +238,6 @@ PawnGuard chains (ALS) the following callbacks. If your gamemode also defines th
 
 - **Developer:** `TripleN`
 - **Version:** `Not Available`
+
+## A Final Note 
+- **I created this a while ago, but I'm not sure if it's working properly. Please test it and check**
