@@ -1,6 +1,6 @@
 /*
  * ============================================================================
- *  open.mp Anti-Cheat Library
+ *  PawnGuard for open.mp
  * ----------------------------------------------------------------------------
  *  A server-authoritative anti-cheat for open.mp (SA-MP compatible).
  *
@@ -10,6 +10,8 @@
  *    - Each code has a trigger type: 0 = Disabled, 1 = Warning (admin alert),
  *      2 = Kick, 3 = BanEx. Change it with AC_SetCodeTriggerType(codeid, type).
  *    - A per-player / per-code anti-flood timer prevents alert and kick spam.
+ *    - Players matching AC_IS_ADMIN are exempt from detection and receive
+ *      warnings about other players. The default checks the RCON admin role.
  *    - Detection modules run from the hooked callbacks (OnPlayerUpdate,
  *      OnPlayerWeaponShot, OnPlayerGiveDamage, OnPlayerConnect, ...).
  *    - Money and weapons are kept server-authoritative through
@@ -19,13 +21,13 @@
  *
  *  USAGE
  *        #include <open.mp>
- *        #include "anticheat"        // must come AFTER <open.mp>
+ *        #include <PawnGuard>
  *
  *    Optional logging hook (implement in your gamemode for MySQL etc.):
  *        public AC_OnDetectionLog(playerid, codeid, triggerType, const details[])
  *
  *    Developer : TripleN
- *    Version   : Not Available
+ *    Version   : 2.0.1-openmp
  * ============================================================================
  */
 
@@ -49,7 +51,7 @@
 	#define SPECIAL_ACTION: _:
 #endif
 
-#define AC_VERSION                        "2.0.0-openmp"
+#define AC_VERSION                        "2.0.1-openmp"
 
 #define AC_MAX_CODES                      (53)
 #define AC_MAX_CODE_LENGTH                (4)
@@ -105,6 +107,9 @@
 
 #if !defined AC_MAX_WEAPON_AMMO
 	#define AC_MAX_WEAPON_AMMO            (9999)
+#endif
+#if !defined AC_WEAPON_SYNC_GRACE
+	#define AC_WEAPON_SYNC_GRACE          (1500)
 #endif
 #if !defined AC_RAPIDFIRE_WINDOW
 	#define AC_RAPIDFIRE_WINDOW           (1000)
@@ -211,6 +216,7 @@
 #define AC_CODE_NOPS                      (52)
 
 forward bool:AC_TriggerDetection(playerid, codeid, const details[]);
+forward AC_OnDetectionLog(playerid, codeid, triggerType, const details[]);
 
 new AC_CODE[AC_MAX_CODES][AC_MAX_CODE_LENGTH] =
 {
@@ -293,7 +299,13 @@ new AC_CODE_TRIGGERED_COUNT[AC_MAX_CODES];
 
 new AC_LastTriggerTick[MAX_PLAYERS][AC_MAX_CODES];
 
-new AC_GraceUntil[MAX_PLAYERS];
+enum E_AC_GRACE
+{
+	AC_GraceStart,
+	AC_GraceDuration
+}
+new AC_MoveGrace[MAX_PLAYERS][E_AC_GRACE];
+new AC_MoneyGrace[MAX_PLAYERS][E_AC_GRACE];
 new bool:AC_HasLastPos[MAX_PLAYERS];
 new Float:AC_LastX[MAX_PLAYERS];
 new Float:AC_LastY[MAX_PLAYERS];
@@ -307,6 +319,11 @@ new AC_ExpectedMoney[MAX_PLAYERS];
 new bool:AC_MoneyTracked[MAX_PLAYERS];
 
 new AC_GrantedAmmo[MAX_PLAYERS][_:MAX_WEAPONS];
+new AC_SlotWeapon[MAX_PLAYERS][_:MAX_WEAPON_SLOTS];
+new AC_PreGrantWeapon[MAX_PLAYERS][_:MAX_WEAPON_SLOTS];
+new AC_PreGrantAmmo[MAX_PLAYERS][_:MAX_WEAPON_SLOTS];
+new AC_SlotGrace[MAX_PLAYERS][_:MAX_WEAPON_SLOTS][E_AC_GRACE];
+new AC_LastInventoryTick[MAX_PLAYERS];
 new AC_LastShotTick[MAX_PLAYERS];
 new AC_LastWeapon[MAX_PLAYERS];
 new AC_ShotWindowStart[MAX_PLAYERS];
@@ -437,17 +454,42 @@ static stock bool:AC_TrackIPConnect(const ip[])
 	return false;
 }
 
-static stock AC_RememberPosition(playerid)
+static stock AC_GraceRemaining(grace[E_AC_GRACE], now)
 {
-	new Float:x, Float:y, Float:z;
-	if (GetPlayerPos(playerid, x, y, z))
+	new elapsed = now - grace[AC_GraceStart];
+	if (elapsed >= 0 && elapsed < grace[AC_GraceDuration])
 	{
-		AC_LastX[playerid] = x;
-		AC_LastY[playerid] = y;
-		AC_LastZ[playerid] = z;
-		AC_LastMoveTick[playerid] = GetTickCount();
-		AC_HasLastPos[playerid] = true;
+		return grace[AC_GraceDuration] - elapsed;
 	}
+	grace[AC_GraceDuration] = 0;
+	return 0;
+}
+
+static stock AC_StartGrace(grace[E_AC_GRACE], now, ms)
+{
+	if (ms <= 0 || AC_GraceRemaining(grace, now) >= ms) return;
+	grace[AC_GraceStart] = now;
+	grace[AC_GraceDuration] = ms;
+}
+
+static stock AC_ResetMovement(playerid)
+{
+	AC_HasLastPos[playerid] = false;
+	AC_SpeedTicks[playerid] = 0;
+	AC_AirTicks[playerid] = 0;
+	AC_FlyTicks[playerid] = 0;
+}
+
+static stock AC_ClearWeaponState(playerid)
+{
+	for (new slot = 0; slot < _:MAX_WEAPON_SLOTS; slot++)
+	{
+		AC_GrantedAmmo[playerid][AC_SlotWeapon[playerid][slot]] = 0;
+		AC_SlotWeapon[playerid][slot] = 0;
+		AC_PreGrantWeapon[playerid][slot] = 0;
+		AC_SlotGrace[playerid][slot][AC_GraceDuration] = 0;
+	}
+	AC_LastInventoryTick[playerid] = 0;
 }
 
 static stock AC_ResetPlayerState(playerid)
@@ -459,15 +501,9 @@ static stock AC_ResetPlayerState(playerid)
 		AC_LastTriggerTick[playerid][i] = 0;
 	}
 
-	AC_GraceUntil[playerid]   = 0;
-	AC_HasLastPos[playerid]   = false;
-	AC_LastX[playerid]        = 0.0;
-	AC_LastY[playerid]        = 0.0;
-	AC_LastZ[playerid]        = 0.0;
-	AC_LastMoveTick[playerid] = 0;
-	AC_SpeedTicks[playerid]   = 0;
-	AC_AirTicks[playerid]     = 0;
-	AC_FlyTicks[playerid]     = 0;
+	AC_MoveGrace[playerid][AC_GraceDuration] = 0;
+	AC_MoneyGrace[playerid][AC_GraceDuration] = 0;
+	AC_ResetMovement(playerid);
 
 	AC_ExpectedMoney[playerid] = 0;
 	AC_MoneyTracked[playerid]  = false;
@@ -477,10 +513,7 @@ static stock AC_ResetPlayerState(playerid)
 	AC_ShotWindowStart[playerid] = 0;
 	AC_ShotCount[playerid]       = 0;
 
-	for (new i = 0; i < _:MAX_WEAPONS; i++)
-	{
-		AC_GrantedAmmo[playerid][i] = 0;
-	}
+	AC_ClearWeaponState(playerid);
 }
 
 stock AC_Init()
@@ -497,7 +530,7 @@ stock AC_Init()
 	}
 
 	AC_Initialized = true;
-	printf("[AC] open.mp Anti-Cheat v%s ready (%d codes).", AC_VERSION, AC_MAX_CODES);
+	printf("[AC] PawnGuard v%s ready (%d codes).", AC_VERSION, AC_MAX_CODES);
 }
 
 stock bool:AC_SetCodeTriggerType(codeid, triggerType)
@@ -526,8 +559,19 @@ stock bool:AC_GetTriggerTypeName(triggerType, dest[], len = sizeof dest)
 stock AC_SkipChecks(playerid, milliseconds = 1000)
 {
 	if (playerid < 0 || playerid >= MAX_PLAYERS) return;
-	AC_GraceUntil[playerid] = GetTickCount() + milliseconds;
-	AC_HasLastPos[playerid] = false;
+	new now = GetTickCount();
+	if (milliseconds > 0)
+	{
+		AC_StartGrace(AC_MoveGrace[playerid], now, milliseconds);
+		AC_StartGrace(AC_MoneyGrace[playerid], now, milliseconds);
+		AC_MoneyTracked[playerid] = false;
+	}
+	else
+	{
+		AC_MoveGrace[playerid][AC_GraceDuration] = 0;
+		AC_MoneyGrace[playerid][AC_GraceDuration] = 0;
+	}
+	AC_ResetMovement(playerid);
 }
 
 stock AC_TeleportPlayer(playerid, Float:x, Float:y, Float:z, interior = -1)
@@ -540,56 +584,113 @@ stock AC_TeleportPlayer(playerid, Float:x, Float:y, Float:z, interior = -1)
 	return SetPlayerPos(playerid, x, y, z);
 }
 
+static stock AC_BalanceAfterGrant(balance, amount)
+{
+	if (amount > 0 && balance > AC_MAX_MONEY - amount) return AC_MAX_MONEY;
+	if (amount < 0 && balance < cellmin - amount) return cellmin;
+	return min(balance + amount, AC_MAX_MONEY);
+}
+
 stock bool:AC_GivePlayerMoney(playerid, amount)
 {
 	if (!IsPlayerConnected(playerid)) return false;
+	new actual = GetPlayerMoney(playerid);
+	new expected = AC_MoneyTracked[playerid] ? min(actual, AC_ExpectedMoney[playerid]) : actual;
+	new delta = AC_BalanceAfterGrant(actual, min(amount, AC_MAX_MONEY_GRANT)) - actual;
+	if (!GivePlayerMoney(playerid, delta)) return false;
 
-	if (amount > AC_MAX_MONEY_GRANT)
-	{
-		new details[64];
-		format(details, sizeof details, "grant %d exceeds limit %d", amount, AC_MAX_MONEY_GRANT);
-		AC_TriggerDetection(playerid, AC_CODE_MONEY, details);
-		amount = AC_MAX_MONEY_GRANT;
-	}
-
-	AC_ExpectedMoney[playerid] += amount;
-	if (AC_ExpectedMoney[playerid] > AC_MAX_MONEY) AC_ExpectedMoney[playerid] = AC_MAX_MONEY;
-	if (AC_ExpectedMoney[playerid] < 0) AC_ExpectedMoney[playerid] = 0;
-
-	return GivePlayerMoney(playerid, amount);
+	AC_ExpectedMoney[playerid] = AC_BalanceAfterGrant(expected, delta);
+	AC_MoneyTracked[playerid] = true;
+	return true;
 }
 
 stock bool:AC_ResetPlayerMoney(playerid)
 {
-	if (!IsPlayerConnected(playerid)) return false;
+	if (!IsPlayerConnected(playerid) || !ResetPlayerMoney(playerid)) return false;
 	AC_ExpectedMoney[playerid] = 0;
-	return ResetPlayerMoney(playerid);
+	AC_MoneyTracked[playerid] = true;
+	return true;
+}
+
+static stock WEAPON_SLOT:AC_WeaponSlot(WEAPON:weaponid)
+{
+	new id = _:weaponid;
+	if (id < 0 || id >= _:MAX_WEAPONS || (id >= 19 && id <= 21)) return UNKNOWN_WEAPON_SLOT;
+	return GetWeaponSlot(weaponid);
+}
+
+static stock AC_SetSlotAllowance(playerid, WEAPON_SLOT:slot, WEAPON:weaponid, ammo)
+{
+	AC_GrantedAmmo[playerid][AC_SlotWeapon[playerid][_:slot]] = 0;
+	AC_SlotWeapon[playerid][_:slot] = _:weaponid;
+	AC_PreGrantWeapon[playerid][_:slot] = 0;
+	AC_GrantedAmmo[playerid][_:weaponid] = (weaponid == WEAPON_FIST) ? 0 : ammo;
+	AC_StartGrace(AC_SlotGrace[playerid][_:slot], GetTickCount(), AC_WEAPON_SYNC_GRACE);
+}
+
+stock bool:AC_AuthorizeWeapon(playerid, WEAPON:weaponid, ammo)
+{
+	if (!IsPlayerConnected(playerid) || ammo < 0) return false;
+	new WEAPON_SLOT:slot = AC_WeaponSlot(weaponid);
+	if (_:slot < 0 || _:slot >= _:MAX_WEAPON_SLOTS) return false;
+	AC_SetSlotAllowance(playerid, slot, weaponid, ammo);
+	return true;
+}
+
+static stock AC_SpawnWeaponState(playerid)
+{
+	AC_ClearWeaponState(playerid);
+	new team, skin, Float:x, Float:y, Float:z, Float:angle;
+	new WEAPON:weapons[3], rounds[3];
+	if (!GetSpawnInfo(playerid, team, skin, x, y, z, angle,
+		weapons[0], rounds[0], weapons[1], rounds[1], weapons[2], rounds[2])) return;
+	for (new i = 0; i < sizeof weapons; i++)
+	{
+		if (weapons[i] == WEAPON_FIST || rounds[i] < 0) continue;
+		new WEAPON_SLOT:slot = AC_WeaponSlot(weapons[i]);
+		if (_:slot < 0 || _:slot >= _:MAX_WEAPON_SLOTS) continue;
+		new carried = AC_GrantedAmmo[playerid][AC_SlotWeapon[playerid][_:slot]];
+		AC_SetSlotAllowance(playerid, slot, weapons[i], min(carried, cellmax - rounds[i]) + rounds[i]);
+	}
 }
 
 stock bool:AC_GivePlayerWeapon(playerid, WEAPON:weaponid, ammo)
 {
-	new id = _:weaponid;
-	new details[64];
-
 	if (!IsPlayerConnected(playerid)) return false;
+	new WEAPON_SLOT:slot = AC_WeaponSlot(weaponid);
+	if (_:slot < 0 || _:slot >= _:MAX_WEAPON_SLOTS) return false;
 
-	if (id < 0 || id >= _:MAX_WEAPONS)
+	// GTA can carry ammunition into a replacement weapon in the same slot.
+	new previous = AC_SlotWeapon[playerid][_:slot], carried;
+	new WEAPON:held, rounds;
+	if (!GetPlayerWeaponData(playerid, slot, held, rounds) || rounds < 0) held = WEAPON_FIST;
+	if (previous != 0)
 	{
-		format(details, sizeof details, "invalid weapon %d", id);
-		AC_TriggerDetection(playerid, AC_CODE_WEAPON, details);
-		return false;
+		carried = AC_GrantedAmmo[playerid][previous];
+		new bool:knownPending = _:held == AC_PreGrantWeapon[playerid][_:slot] && rounds <= AC_PreGrantAmmo[playerid][_:slot];
+		if (!knownPending && (_:held != previous || rounds > carried)) held = WEAPON_FIST;
+	}
+	else if (held != WEAPON_FIST)
+	{
+		carried = rounds;
 	}
 
-	if (ammo < 0 || ammo > AC_MAX_WEAPON_AMMO)
+	ammo = clamp(ammo, 0, AC_MAX_WEAPON_AMMO);
+	if (!GivePlayerWeapon(playerid, weaponid, ammo)) return false;
+	AC_SetSlotAllowance(playerid, slot, weaponid, min(carried, cellmax - ammo) + ammo);
+	if (held != WEAPON_FIST && (held != weaponid || ammo > 0))
 	{
-		format(details, sizeof details, "ammo %d for weapon %d", ammo, id);
-		AC_TriggerDetection(playerid, AC_CODE_AMMO_ADD, details);
-		if (ammo > AC_MAX_WEAPON_AMMO) ammo = AC_MAX_WEAPON_AMMO;
-		if (ammo < 0) ammo = 0;
+		AC_PreGrantWeapon[playerid][_:slot] = _:held;
+		AC_PreGrantAmmo[playerid][_:slot] = rounds;
 	}
+	return true;
+}
 
-	AC_GrantedAmmo[playerid][id] += ammo;
-	return GivePlayerWeapon(playerid, weaponid, ammo);
+stock bool:AC_ResetPlayerWeapons(playerid)
+{
+	if (!IsPlayerConnected(playerid) || !ResetPlayerWeapons(playerid)) return false;
+	AC_ClearWeaponState(playerid);
+	return true;
 }
 
 stock bool:AC_TriggerDetection(playerid, codeid, const details[])
@@ -602,7 +703,7 @@ stock bool:AC_TriggerDetection(playerid, codeid, const details[])
 	if (!AC_Initialized) AC_Init();
 
 	if (playerid < 0 || playerid >= MAX_PLAYERS) return false;
-	if (!IsPlayerConnected(playerid)) return false;
+	if (!IsPlayerConnected(playerid) || AC_IS_ADMIN(playerid)) return false;
 	if (codeid < 0 || codeid >= AC_MAX_CODES) return false;
 
 	triggerType = AC_CODE_TRIGGER_TYPE[codeid];
@@ -623,7 +724,7 @@ stock bool:AC_TriggerDetection(playerid, codeid, const details[])
 
 	AC_CODE_TRIGGERED_COUNT[codeid]++;
 
-	printf("[AC] %s (id=%d ip=%s) -> %s %s | %s",
+	printf("[AC PawnGuard] %s (id=%d ip=%s) -> %s %s | %s",
 		name, playerid, ip, AC_CODE[codeid], AC_CODE_NAME[codeid], safeDetails);
 
 	if (funcidx("AC_OnDetectionLog") != -1)
@@ -643,7 +744,7 @@ stock bool:AC_TriggerDetection(playerid, codeid, const details[])
 		case AC_CODE_TRIGGER_TYPE_KICK:
 		{
 			new message[100];
-			format(message, sizeof message, "Kicked by anti-cheat: %s", AC_CODE_NAME[codeid]);
+			format(message, sizeof message, "Kicked by PawnGuard: %s", AC_CODE_NAME[codeid]);
 			SendClientMessage(playerid, AC_ALERT_COLOUR, message);
 			Kick(playerid);
 		}
@@ -658,36 +759,75 @@ stock bool:AC_TriggerDetection(playerid, codeid, const details[])
 	return true;
 }
 
-static stock AC_CheckMoney(playerid)
+static stock AC_CheckMoney(playerid, now)
 {
 	new money = GetPlayerMoney(playerid);
-	new diff;
-
-	if (!AC_MoneyTracked[playerid])
+	if (AC_GraceRemaining(AC_MoneyGrace[playerid], now) > 0)
 	{
-		AC_ExpectedMoney[playerid] = money;
+		AC_ExpectedMoney[playerid] = min(money, AC_MAX_MONEY);
 		AC_MoneyTracked[playerid] = true;
 		return;
 	}
-
+	if (!AC_MoneyTracked[playerid])
+	{
+		AC_ExpectedMoney[playerid] = min(money, AC_MAX_MONEY);
+		AC_MoneyTracked[playerid] = true;
+	}
 	if (money > AC_MAX_MONEY)
 	{
 		new details[64];
 		format(details, sizeof details, "money %d above maximum %d", money, AC_MAX_MONEY);
 		AC_TriggerDetection(playerid, AC_CODE_MONEY, details);
-		AC_ExpectedMoney[playerid] = money;
-		return;
 	}
-
-	diff = money - AC_ExpectedMoney[playerid];
-	if (diff > AC_MONEY_TOLERANCE)
+	else if (money <= AC_ExpectedMoney[playerid])
+	{
+		AC_ExpectedMoney[playerid] = money;
+	}
+	else if (AC_ExpectedMoney[playerid] <= cellmax - AC_MONEY_TOLERANCE
+		&& money > AC_ExpectedMoney[playerid] + AC_MONEY_TOLERANCE)
 	{
 		new details[64];
-		format(details, sizeof details, "unaccounted +%d money", diff);
+		format(details, sizeof details, "balance %d, authorized %d", money, AC_ExpectedMoney[playerid]);
 		AC_TriggerDetection(playerid, AC_CODE_MONEY, details);
 	}
+}
 
-	AC_ExpectedMoney[playerid] = money;
+static stock AC_CheckWeapons(playerid, now)
+{
+	new elapsed = now - AC_LastInventoryTick[playerid];
+	if (elapsed >= 0 && elapsed < 500) return;
+	AC_LastInventoryTick[playerid] = now;
+
+	for (new slot = 0; slot < _:MAX_WEAPON_SLOTS; slot++)
+	{
+		new expected = AC_SlotWeapon[playerid][slot];
+		if (!expected || AC_GraceRemaining(AC_SlotGrace[playerid][slot], now) > 0) continue;
+		new WEAPON:held, ammo;
+		if (!GetPlayerWeaponData(playerid, WEAPON_SLOT:slot, held, ammo)) continue;
+		if (held == WEAPON_FIST) continue;
+		// An older inventory update can arrive after the grant's grace period.
+		if (_:held == AC_PreGrantWeapon[playerid][slot] && ammo >= 0 && ammo <= AC_PreGrantAmmo[playerid][slot]) continue;
+		new details[80];
+		if (_:held != expected)
+		{
+			format(details, sizeof details, "slot %d holds %d, authorized %d", slot, _:held, expected);
+			AC_TriggerDetection(playerid, AC_CODE_WEAPON, details);
+			continue;
+		}
+		AC_PreGrantWeapon[playerid][slot] = 0;
+		// Melee and wearable items do not have a consumable round count.
+		if (slot < _:WEAPON_SLOT_PISTOL || slot > _:WEAPON_SLOT_EQUIPMENT || ammo < 0) continue;
+		if (ammo > AC_GrantedAmmo[playerid][expected])
+		{
+			format(details, sizeof details, "weapon %d has %d rounds, authorized %d",
+				expected, ammo, AC_GrantedAmmo[playerid][expected]);
+			AC_TriggerDetection(playerid, AC_CODE_AMMO_ADD, details);
+		}
+		else
+		{
+			AC_GrantedAmmo[playerid][expected] = ammo;
+		}
+	}
 }
 
 static stock bool:AC_CheckWeaponShot(playerid, weaponid, hittype, hitid, Float:fX, Float:fY, Float:fZ)
@@ -695,7 +835,7 @@ static stock bool:AC_CheckWeaponShot(playerid, weaponid, hittype, hitid, Float:f
 	new now;
 
 	if (!IsPlayerConnected(playerid)) return true;
-	if (IsPlayerNPC(playerid)) return true;
+	if (IsPlayerNPC(playerid) || AC_IS_ADMIN(playerid)) return true;
 
 	if (!AC_IsValidBulletWeapon(weaponid))
 	{
@@ -775,9 +915,11 @@ static stock AC_CheckDamage(playerid, damagedid, Float:amount, weaponid)
 {
 	if (!IsPlayerConnected(playerid) || !IsPlayerConnected(damagedid)) return;
 	if (playerid == damagedid) return;
-	if (IsPlayerNPC(playerid)) return;
+	if (IsPlayerNPC(playerid) || AC_IS_ADMIN(playerid)) return;
 
-	if (GetPlayerState(playerid) == PLAYER_STATE_WASTED)
+	// open.mp reports all fire and explosions by cause, even when damage arrives later.
+	new bool:delayedDamage = weaponid == _:WEAPON_FLAMETHROWER || weaponid == _:REASON_EXPLOSION;
+	if (!delayedDamage && GetPlayerState(playerid) == PLAYER_STATE_WASTED)
 	{
 		new details[64];
 		format(details, sizeof details, "damage %.1f while wasted (w=%d)", amount, weaponid);
@@ -785,7 +927,7 @@ static stock AC_CheckDamage(playerid, damagedid, Float:amount, weaponid)
 		return;
 	}
 
-	if (AC_IsFirearm(weaponid))
+	if (!delayedDamage && AC_IsFirearm(weaponid))
 	{
 		new Float:distance = AC_PlayerDistance(playerid, damagedid);
 		if (distance > AC_MAX_HIT_DISTANCE)
@@ -804,178 +946,139 @@ static stock AC_CheckDamage(playerid, damagedid, Float:amount, weaponid)
 	}
 }
 
-static stock AC_CheckMovement(playerid)
+static stock bool:AC_Sustained(bool:condition, &count, required)
 {
-	new now, elapsed, vehicleid;
-	new PLAYER_STATE:pstate = GetPlayerState(playerid);
-	new SPECIAL_ACTION:paction = GetPlayerSpecialAction(playerid);
-	new bool:inVehicle, bool:surfing;
-	new Float:x, Float:y, Float:z;
-	new Float:dx, Float:dy, Float:dz, Float:step;
-	new Float:teleportLimit;
-	new Float:vx, Float:vy, Float:vz, Float:horizontal;
-	new Float:vvx, Float:vvy, Float:vvz, Float:vehicleSpeed;
+	if (!condition)
+	{
+		count = 0;
+		return false;
+	}
+	if (++count < required) return false;
+	count = 0;
+	return true;
+}
 
+static stock bool:AC_LandVehicle(vehicleModel)
+{
+	// Aircraft, hovercraft, boats and rail vehicles have different movement physics.
+	switch (vehicleModel)
+	{
+		case 417, 425, 447, 460, 464, 465, 469, 476, 487, 488, 497, 501,
+			511, 512, 513, 519, 520, 548, 553, 563, 577, 592, 593,
+			430, 446, 452, 453, 454, 472, 473, 484, 493, 539, 595,
+			449, 537, 538, 569, 570, 590: return false;
+	}
+	return vehicleModel >= 400 && vehicleModel <= 611;
+}
+
+static stock bool:AC_AirborneEvidence(playerid, Float:x, Float:y, Float:z, bool:driving, bool:drifting)
+{
+	#if defined AC_GET_GROUND_Z
+		new Float:surface;
+		if (AC_GET_GROUND_Z(playerid, x, y, z, surface)) return (z - surface > AC_FLY_MIN_HEIGHT);
+	#else
+		#pragma unused x, y, z
+	#endif
+
+	// Stock open.mp has no terrain query. Use a velocity discrepancy or a falling animation.
+	if (drifting) return true;
+	if (driving) return false;
+	static lastAnimation[MAX_PLAYERS], bool:falling[MAX_PLAYERS];
+	new animation = GetPlayerAnimationIndex(playerid);
+	if (animation <= 0) return false;
+	if (animation != lastAnimation[playerid])
+	{
+		new library[16], name[32];
+		falling[playerid] = GetAnimationName(animation, library, sizeof library, name, sizeof name)
+			&& !strcmp(library, "PED", true) && (!strcmp(name, "FALL_fall", true) || !strcmp(name, "FALL_glide", true));
+		lastAnimation[playerid] = animation;
+	}
+	return falling[playerid];
+}
+
+static stock AC_CheckMovement(playerid, PLAYER_STATE:pstate, now)
+{
 	if (IsPlayerNPC(playerid)) return;
-
-	now = GetTickCount();
-
-	if (AC_GraceUntil[playerid] > now)
+	if ((pstate != PLAYER_STATE_ONFOOT && pstate != PLAYER_STATE_DRIVER)
+		|| AC_GraceRemaining(AC_MoveGrace[playerid], now) > 0)
 	{
-		AC_RememberPosition(playerid);
+		AC_ResetMovement(playerid);
 		return;
 	}
 
-	if (pstate != PLAYER_STATE_ONFOOT && pstate != PLAYER_STATE_DRIVER && pstate != PLAYER_STATE_PASSENGER)
-	{
-		AC_HasLastPos[playerid] = false;
-		return;
-	}
-
+	new Float:x, Float:y, Float:z;
 	if (!GetPlayerPos(playerid, x, y, z)) return;
-
-	if (!AC_HasLastPos[playerid])
-	{
-		AC_LastX[playerid] = x;
-		AC_LastY[playerid] = y;
-		AC_LastZ[playerid] = z;
-		AC_LastMoveTick[playerid] = now;
-		AC_HasLastPos[playerid] = true;
-		return;
-	}
-
-	elapsed = now - AC_LastMoveTick[playerid];
-	if (elapsed < 1) elapsed = 1;
-
-	dx = x - AC_LastX[playerid];
-	dy = y - AC_LastY[playerid];
-	dz = z - AC_LastZ[playerid];
-	step = VectorSize(dx, dy, dz);
-	inVehicle = IsPlayerInAnyVehicle(playerid);
-
-	teleportLimit = inVehicle ? (AC_TELEPORT_DISTANCE * 2.0) : AC_TELEPORT_DISTANCE;
-	if (step > teleportLimit)
-	{
-		new details[80];
-		format(details, sizeof details, "jump %.1f units in %d ms", step, elapsed);
-		AC_TriggerDetection(playerid,
-			inVehicle ? AC_CODE_TELEPORT_VEHICLE : AC_CODE_TELEPORT_ONFOOT, details);
-
-		AC_LastX[playerid] = x;
-		AC_LastY[playerid] = y;
-		AC_LastZ[playerid] = z;
-		AC_LastMoveTick[playerid] = now;
-		return;
-	}
-
-	GetPlayerVelocity(playerid, vx, vy, vz);
-	horizontal = VectorSize(vx, vy, 0.0);
-
-	if (inVehicle)
-	{
-		vehicleid = GetPlayerVehicleID(playerid);
-		if (vehicleid != INVALID_VEHICLE_ID)
-		{
-			GetVehicleVelocity(vehicleid, vvx, vvy, vvz);
-			vehicleSpeed = VectorSize(vvx, vvy, vvz);
-
-			if (vehicleSpeed > AC_MAX_VEHICLE_SPEED)
-			{
-				AC_SpeedTicks[playerid]++;
-				if (AC_SpeedTicks[playerid] >= AC_SPEED_TICKS_REQUIRED)
-				{
-					new details[64];
-					format(details, sizeof details, "vehicle speed %.2f", vehicleSpeed);
-					AC_TriggerDetection(playerid, AC_CODE_SPEEDHACK_VEHICLE, details);
-					AC_SpeedTicks[playerid] = 0;
-				}
-			}
-			else
-			{
-				AC_SpeedTicks[playerid] = 0;
-			}
-
-			if (z > AC_FLY_MIN_HEIGHT
-				&& AC_AbsFloat(vvz) < AC_FLY_MAX_VERTICAL
-				&& horizontal > AC_AIRBREAK_MIN_HORIZONTAL)
-			{
-				AC_FlyTicks[playerid]++;
-				if (AC_FlyTicks[playerid] >= AC_FLY_TICKS_REQUIRED)
-				{
-					new details[64];
-					format(details, sizeof details, "vehicle fly z=%.1f vz=%.2f", z, vvz);
-					AC_TriggerDetection(playerid, AC_CODE_FLYHACK_VEHICLE, details);
-					AC_FlyTicks[playerid] = 0;
-				}
-			}
-			else
-			{
-				AC_FlyTicks[playerid] = 0;
-			}
-		}
-	}
-	else
-	{
-
-		if (horizontal > AC_MAX_ONFOOT_SPEED)
-		{
-			AC_SpeedTicks[playerid]++;
-			if (AC_SpeedTicks[playerid] >= AC_SPEED_TICKS_REQUIRED)
-			{
-				new details[64];
-				format(details, sizeof details, "onfoot speed %.2f", horizontal);
-				AC_TriggerDetection(playerid, AC_CODE_SPEEDHACK_ONFOOT, details);
-				AC_SpeedTicks[playerid] = 0;
-			}
-		}
-		else
-		{
-			AC_SpeedTicks[playerid] = 0;
-		}
-
-		surfing = (GetPlayerSurfingVehicleID(playerid) != INVALID_VEHICLE_ID);
-
-		if (paction != SPECIAL_ACTION_USEJETPACK && !surfing)
-		{
-			if (z > AC_FLY_MIN_HEIGHT
-				&& AC_AbsFloat(vz) < AC_AIRBREAK_MAX_VERTICAL
-				&& horizontal > AC_AIRBREAK_MIN_HORIZONTAL)
-			{
-				AC_AirTicks[playerid]++;
-				if (AC_AirTicks[playerid] >= AC_AIRBREAK_TICKS_REQUIRED)
-				{
-					new details[80];
-					format(details, sizeof details, "airbreak z=%.1f h=%.2f vz=%.2f", z, horizontal, vz);
-					AC_TriggerDetection(playerid, AC_CODE_AIRBREAK_ONFOOT, details);
-					AC_AirTicks[playerid] = 0;
-				}
-
-				AC_FlyTicks[playerid]++;
-				if (AC_FlyTicks[playerid] >= AC_FLY_TICKS_REQUIRED)
-				{
-					new details[80];
-					format(details, sizeof details, "flyhack z=%.1f vz=%.2f", z, vz);
-					AC_TriggerDetection(playerid, AC_CODE_FLYHACK_ONFOOT, details);
-					AC_FlyTicks[playerid] = 0;
-				}
-			}
-			else
-			{
-				AC_AirTicks[playerid] = 0;
-				AC_FlyTicks[playerid] = 0;
-			}
-		}
-		else
-		{
-			AC_AirTicks[playerid] = 0;
-			AC_FlyTicks[playerid] = 0;
-		}
-	}
-
+	new elapsed = now - AC_LastMoveTick[playerid];
+	new Float:dx = x - AC_LastX[playerid], Float:dy = y - AC_LastY[playerid], Float:dz = z - AC_LastZ[playerid];
+	new bool:hadSample = AC_HasLastPos[playerid];
 	AC_LastX[playerid] = x;
 	AC_LastY[playerid] = y;
 	AC_LastZ[playerid] = z;
 	AC_LastMoveTick[playerid] = now;
+	AC_HasLastPos[playerid] = true;
+	if (!hadSample || elapsed < 0) return;
+
+	new bool:driving = (pstate == PLAYER_STATE_DRIVER);
+	new Float:limit = driving ? (2.0 * AC_TELEPORT_DISTANCE) : AC_TELEPORT_DISTANCE;
+	if (elapsed > 1000)
+	{
+		limit *= float(elapsed) / 1000.0;
+		AC_SpeedTicks[playerid] = AC_AirTicks[playerid] = AC_FlyTicks[playerid] = 0;
+	}
+	new Float:step = VectorSize(dx, dy, dz);
+	if (step > limit)
+	{
+		new details[80];
+		format(details, sizeof details, "jump %.1f units in %d ms", step, elapsed);
+		AC_TriggerDetection(playerid, driving ? AC_CODE_TELEPORT_VEHICLE : AC_CODE_TELEPORT_ONFOOT, details);
+		return;
+	}
+
+	new vehicleid, Float:vx, Float:vy, Float:vz;
+	if (driving)
+	{
+		vehicleid = GetPlayerVehicleID(playerid);
+		if (!GetVehicleVelocity(vehicleid, vx, vy, vz)) return;
+	}
+	else if (!GetPlayerVelocity(playerid, vx, vy, vz)) return;
+
+	new Float:horizontal = VectorSize(vx, vy, 0.0);
+	new Float:moveSpeed = driving ? VectorSize(vx, vy, vz) : horizontal;
+	new Float:maxSpeed = driving ? AC_MAX_VEHICLE_SPEED : AC_MAX_ONFOOT_SPEED;
+	if (AC_Sustained(moveSpeed > maxSpeed, AC_SpeedTicks[playerid], AC_SPEED_TICKS_REQUIRED))
+	{
+		new details[48];
+		format(details, sizeof details, "speed %.2f", moveSpeed);
+		AC_TriggerDetection(playerid, driving ? AC_CODE_SPEEDHACK_VEHICLE : AC_CODE_SPEEDHACK_ONFOOT, details);
+	}
+
+	new Float:travel = VectorSize(dx, dy, 0.0);
+	// GTA velocity units correspond to about 50 world units per second.
+	new bool:drifting = elapsed > 0 && elapsed <= 1000 && horizontal < AC_AIRBREAK_MAX_VERTICAL
+		&& travel > 0.25 && travel > (AC_AIRBREAK_MIN_HORIZONTAL * 0.05 * float(elapsed));
+	new Float:maxVertical = driving ? AC_FLY_MAX_VERTICAL : AC_AIRBREAK_MAX_VERTICAL;
+	new bool:airborne = false;
+	if (AC_AbsFloat(vz) < maxVertical && (drifting || horizontal > AC_AIRBREAK_MIN_HORIZONTAL))
+	{
+		if (driving)
+		{
+			new cab = GetVehicleCab(vehicleid);
+			if ((cab == 0 || cab == INVALID_VEHICLE_ID) && AC_LandVehicle(GetVehicleModel(vehicleid)))
+				airborne = AC_AirborneEvidence(playerid, x, y, z, true, drifting);
+		}
+		else if (GetPlayerSpecialAction(playerid) != SPECIAL_ACTION_USEJETPACK
+			&& GetPlayerWeapon(playerid) != WEAPON_PARACHUTE
+			&& GetPlayerSurfingVehicleID(playerid) == INVALID_VEHICLE_ID
+			&& GetPlayerSurfingObjectID(playerid) == INVALID_OBJECT_ID
+			&& GetPlayerSurfingPlayerObjectID(playerid) == INVALID_OBJECT_ID)
+		{
+			airborne = AC_AirborneEvidence(playerid, x, y, z, false, drifting);
+		}
+	}
+	if (AC_Sustained(!driving && airborne && drifting, AC_AirTicks[playerid], AC_AIRBREAK_TICKS_REQUIRED))
+		AC_TriggerDetection(playerid, AC_CODE_AIRBREAK_ONFOOT, "sustained travel without matching velocity");
+	if (AC_Sustained(airborne && (driving || !drifting), AC_FlyTicks[playerid], AC_FLY_TICKS_REQUIRED))
+		AC_TriggerDetection(playerid, driving ? AC_CODE_FLYHACK_VEHICLE : AC_CODE_FLYHACK_ONFOOT, "sustained level motion in air");
 }
 
 public OnGameModeInit()
@@ -995,9 +1098,10 @@ public OnPlayerConnect(playerid)
 	AC_ResetPlayerState(playerid);
 	if (!AC_Initialized) AC_Init();
 
+	new bool:checkLimits = !(AC_IS_ADMIN(playerid));
 	GetPlayerIp(playerid, ip, sizeof ip);
 
-	if (maxPerIp > 0)
+	if (checkLimits && maxPerIp > 0)
 	{
 		count = AC_CountIP(ip, playerid);
 		if (count >= maxPerIp)
@@ -1009,7 +1113,8 @@ public OnPlayerConnect(playerid)
 		}
 	}
 
-	if (AC_TrackIPConnect(ip))
+	// Count every connection for other players sharing the same IP.
+	if (AC_TrackIPConnect(ip) && checkLimits)
 	{
 		new details[96];
 		format(details, sizeof details, "rapid reconnects from %s", ip);
@@ -1033,13 +1138,10 @@ public OnPlayerDisconnect(playerid, reason)
 
 public OnPlayerSpawn(playerid)
 {
-	AC_GraceUntil[playerid] = GetTickCount() + AC_SPAWN_GRACE;
-	AC_HasLastPos[playerid] = false;
-	AC_SpeedTicks[playerid] = 0;
-	AC_AirTicks[playerid] = 0;
-	AC_FlyTicks[playerid] = 0;
-
-	AC_ExpectedMoney[playerid] = GetPlayerMoney(playerid);
+	AC_StartGrace(AC_MoveGrace[playerid], GetTickCount(), AC_SPAWN_GRACE);
+	AC_ResetMovement(playerid);
+	AC_SpawnWeaponState(playerid);
+	AC_ExpectedMoney[playerid] = min(GetPlayerMoney(playerid), AC_MAX_MONEY);
 	AC_MoneyTracked[playerid] = true;
 
 	if (funcidx("AC_OnPlayerSpawn") != -1)
@@ -1049,14 +1151,10 @@ public OnPlayerSpawn(playerid)
 
 public OnPlayerStateChange(playerid, PLAYER_STATE:newstate, PLAYER_STATE:oldstate)
 {
-	if (newstate == PLAYER_STATE_DRIVER || newstate == PLAYER_STATE_PASSENGER)
-	{
-
-		AC_GraceUntil[playerid] = GetTickCount() + AC_STATE_GRACE;
-		AC_HasLastPos[playerid] = false;
-		AC_SpeedTicks[playerid] = 0;
-		AC_FlyTicks[playerid] = 0;
-	}
+	AC_ResetMovement(playerid);
+	if (newstate == PLAYER_STATE_DRIVER || newstate == PLAYER_STATE_PASSENGER
+		|| oldstate == PLAYER_STATE_DRIVER || oldstate == PLAYER_STATE_PASSENGER)
+		AC_StartGrace(AC_MoveGrace[playerid], GetTickCount(), AC_STATE_GRACE);
 
 	if (funcidx("AC_OnPlayerStateChange") != -1)
 		return CallLocalFunction("AC_OnPlayerStateChange", "iii", playerid, _:newstate, _:oldstate);
@@ -1068,12 +1166,20 @@ public OnPlayerUpdate(playerid)
 	if (IsPlayerConnected(playerid))
 	{
 		new PLAYER_STATE:pstate = GetPlayerState(playerid);
-		if (pstate == PLAYER_STATE_ONFOOT
+		if (AC_IS_ADMIN(playerid))
+		{
+			// Start a new movement sample and shot window when staff duty ends.
+			AC_ResetMovement(playerid);
+			AC_ShotWindowStart[playerid] = 0;
+		}
+		else if (pstate == PLAYER_STATE_ONFOOT
 			|| pstate == PLAYER_STATE_DRIVER
 			|| pstate == PLAYER_STATE_PASSENGER)
 		{
-			AC_CheckMoney(playerid);
-			AC_CheckMovement(playerid);
+			new now = GetTickCount();
+			AC_CheckMoney(playerid, now);
+			AC_CheckWeapons(playerid, now);
+			AC_CheckMovement(playerid, pstate, now);
 		}
 	}
 
